@@ -346,9 +346,10 @@ fn k6_decode_schedule() {
         });
         for (plat, splits) in [(&gpu, ks), (&gb10(), ks / 4)] {
             let mut dev = pinned(plat, Compute::Bf16, form);
-            assert_entries(form, &low(&graph, 1, &dev), &["dtr_m1f1"]);
-            dev.knobs.parse("trellis_turned:m1f_db=1").unwrap();
-            dev.knobs.parse("trellis_turned:min_blocks=4").unwrap();
+            assert_entries(form, &low(&graph, 1, &dev), &[entry]);
+            for kv in ["dec_tma=0", "m1f_db=1", "min_blocks=4"] {
+                dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
+            }
             for m in 1..=4 {
                 let plan = low(&graph, m, &dev);
                 assert!(has_def(&plan, entry, "#define MMA_M1F_DB 1\n"));
@@ -389,7 +390,7 @@ fn k6_decode_schedule() {
     for (bits, tile, want) in [
         (6, 16, "dtr_m1f2_db"),
         (6, 32, "dtr_m1f4"),
-        (5, 8, "dtr_m1f1"),
+        (5, 8, "dtr_m1f1_db"),
     ] {
         let mut dev = pinned(&gpu, Compute::Bf16, &format!("trellis_k{bits}_mul1_f16"));
         dev.knobs.parse("trellis_mma:m1f_db=1").unwrap();
@@ -522,13 +523,19 @@ fn k4p5_tma_knobs() {
         "t|k4p5_tma=2,T16|dtr_k4p5_gen2|BASE;TN1;S1;TMA;DTR_T2_BLK 3||26756",
         "t|k4p5_tma=2,tile_rows=32|dtr_k4p5_gen4|MMA_K2_BITS 9|TMA|17408",
         "p|k4p5_tma=2,t8_min_blocks=3|dtr_k4p5_gen1|BASE;TN0;TMA;DTR_T1_BLK 3||26752",
-        "k|k4p5_tma=2|dtr_k2_gen1||TMA|24576",
+        "k|dec_tma=0,k4p5_tma=2|dtr_k2_gen1||TMA;DEC|24576",
+        "k||dtr_k2_gen1|DEC|TMA|24704",
+        "5|tile_rows=16|dtr_m1f2_db|MMA_M1F_DB 1;DEC|TMA|28800",
+        "6||dtr_m1f1_db|MMA_M1F_DB 1;DEC|TMA|32896",
+        "6|m1f_db=0|dtr_m1f1||DEC|20480",
     ];
     for row in cases {
         let p: Vec<_> = row.split('|').collect();
         let (g, rows, form, rule) = match p[0] {
             "p" => (&pg, 8, k4p5, "trellis_mma"),
             "k" => (&tg, 16, k4, "trellis_turned"),
+            "5" => (&tg, 16, "trellis_k5_mul1_f16", "trellis_turned"),
+            "6" => (&tg, 16, "trellis_k6_mul1_f16", "trellis_turned"),
             _ => (&tg, 16, k4p5, "trellis_turned"),
         };
         let mut dev = pinned(&plat, Compute::Bf16, form);
@@ -545,7 +552,8 @@ fn k4p5_tma_knobs() {
                 .replace("TN0", "MMA_K2_TURNED 0")
                 .replace("S0", "MMA_K2_SPLIT 0")
                 .replace("S1", "MMA_K2_SPLIT 1")
-                .replace("TMA", "DTR_K4P5_TMA 1");
+                .replace("TMA", "DTR_K4P5_TMA 1")
+                .replace("DEC", "DTR_DEC_TMA 1");
             let nl = if want { "\n" } else { "" };
             for d in ex.split(';').filter(|s| !s.is_empty()) {
                 let pat = format!("#define {d}{nl}");
@@ -555,5 +563,102 @@ fn k4p5_tma_knobs() {
         let (name, smem): (_, usize) = (format!("{rule}_{form}"), p[5].parse().unwrap());
         let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
         assert_eq!(step.kernel.needs().group_bytes, smem);
+    }
+}
+
+#[test]
+fn k6_tma_and_knobs() {
+    use tessera_lower::Compute;
+    use tessera_rule_cases::testing::trellis::{cuda_texts, gb10, has_def, low, pinned, sm120};
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+
+    for bad in [
+        "pre_tma=2",
+        "dec_evict=2",
+        "t4_min_blocks=0",
+        "t12_min_blocks=17",
+    ] {
+        assert!(
+            Knobs::default()
+                .parse(&format!("trellis_turned:{bad}"))
+                .is_err(),
+            "{bad}"
+        );
+    }
+    let (form, pre_name, dec_name) = (
+        "trellis_k6_mul1_f16",
+        "trellis_turned_f16_trellis_k6_mul1_f16",
+        "trellis_turned_trellis_k6_mul1_f16",
+    );
+    let g = turned_linear(&TurnedLinear {
+        k: 2048,
+        n: 4096,
+        max_rows: 2048,
+        post: TurnPost::Signs,
+    });
+    let (s121, s120) = (gb10(), sm120("cuda sm_120", 170, 1502e9));
+    let tma = "#define DTR_PRE_TMA 1\n";
+    let run = |r, d: &_, pfx: &str, pat: &str| {
+        let p = low(&g, r, d);
+        let bytes = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == pre_name)
+            .unwrap()
+            .kernel
+            .needs()
+            .group_bytes;
+        let hit = cuda_texts(&p)
+            .iter()
+            .any(|(_, e, t)| e.starts_with(pfx) && t.contains(pat));
+        (bytes, hit)
+    };
+    for (rows, nt, on_b, off_b, blk) in [
+        (24u64, 4, 24_576usize, 40_960usize, 4),
+        (64, 8, 28_800, 28_672, 3),
+        (256, 12, 36_992, 36_864, 3),
+        (2048, 16, 45_184, 45_056, 2),
+    ] {
+        let (pfx, def) = (
+            format!("dtr_pre_m1f_{nt}"),
+            format!("#define DTR_GEN{nt}_BLK {blk}\n"),
+        );
+        let mut d121 = pinned(&s121, Compute::Bf16, form);
+        assert_eq!(run(rows, &d121, &pfx, tma), (on_b, true), "on r={rows}");
+        d121.knobs
+            .parse(&format!("trellis_turned:t{nt}_min_blocks={blk}"))
+            .unwrap();
+        assert!(run(rows, &d121, &pfx, &def).1, "blk r={rows}");
+        d121.knobs.parse("trellis_turned:pre_tma=0").unwrap();
+        assert_eq!(run(rows, &d121, &pfx, tma), (off_b, false), "off r={rows}");
+    }
+    let mut d120 = pinned(&s120, Compute::Bf16, form);
+    assert!(!run(24, &d120, "", tma).1);
+    d120.knobs.parse("trellis_turned:pre_tma=1").unwrap();
+    assert_eq!(run(24, &d120, "", tma), (24_576, true));
+    let entry = "dtr_m1f1_db";
+    for plat in [&s121, &s120] {
+        let mut d = pinned(plat, Compute::Bf16, form);
+        let ev0 = "#define DTR_DEC_EVICT 0\n";
+        assert!(!has_def(&low(&g, 1, &d), entry, ev0));
+        d.knobs.parse("trellis_turned:dec_evict=0").unwrap();
+        assert!(has_def(&low(&g, 1, &d), entry, ev0));
+        for (tile, kv, def) in [
+            (8, "t8_min_blocks=3", "#define DTR_T1_BLK 3\n"),
+            (16, "t16_min_blocks=3", "#define DTR_T2_BLK 3\n"),
+            (32, "t4_min_blocks=2", "#define DTR_T4_BLK 2\n"),
+        ] {
+            let mut dt = pinned(plat, Compute::Bf16, form);
+            dt.knobs
+                .parse(&format!("trellis_turned:tile_rows={tile}"))
+                .unwrap();
+            dt.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
+            let p = low(&g, 1, &dt);
+            assert!(p.steps.iter().any(|s| s.kernel.name() == dec_name));
+            assert!(
+                cuda_texts(&p).iter().any(|(_, _, t)| t.contains(def)),
+                "{kv}"
+            );
+        }
     }
 }

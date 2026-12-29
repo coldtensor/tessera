@@ -1,7 +1,7 @@
 //! CUDA Blackwell rules for DeepSeek-V4.1 `Op::DualAttend`.
 
-use crate::{fmt_code, resolve_cache};
 use tessera_cuda_attention::{io_match, kept_stride, page_shift, plain_io, wave_splits};
+use tessera_cuda_ds41_index::{fmt_code, resolve_cache};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DimExpr, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, kv_read};
@@ -42,7 +42,11 @@ tessera_lower::knob_table! {
     tc_min_rows = 1, knob 1..=256;
     mx8 = 1, knob 0..=1;
     hg64 = 0, knob 0..=2;
+    hg64 = 2, rows 64..=u64::MAX, chip "sm_120";
+    hg64 = 2, rows 64..=u64::MAX, chip "sm_121";
     fuse_rope = 0, knob 0..=1;
+    fuse_rope = 1, chip "sm_120";
+    fuse_rope = 1, chip "sm_121";
 }
 
 fn da_source(entry: &'static str) -> Source {

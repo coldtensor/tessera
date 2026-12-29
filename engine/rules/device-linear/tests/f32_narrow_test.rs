@@ -1,6 +1,4 @@
 //! Selection and parity tests for narrow F32 and BF16 GEMV/MM.
-mod common;
-use common::{cases, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
@@ -8,7 +6,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, lower};
-use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, cuda_runner};
+use tessera_rule_cases::testing::dense::{floats_weight, parity, same, with_rms_x};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::linear;
 type Cases<'a> = &'a [(usize, usize, usize, &'a str)];
@@ -68,7 +68,7 @@ fn narrow_selection() {
     assert_ne!(first(sm75, bf), want);
 }
 fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases) {
-    let Some((cfg, plat)) = cuda_platform() else {
+    let Some((cfg, plat)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(seed);
@@ -103,8 +103,8 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
 fn narrow_cuda_parity() {
     let (gemv, mm) = ("fast_gemv_f32", "fast_mm_f32");
     let plain = cases![
-        (1, 8, 12288, gemv); (64, 8, 12288, mm); (16, 12, 1024, mm); (64, 12, 1024, mm);
-        (64, 16, 1024, mm)
+        (1, 8, 12288, gemv); (64, 8, 12288, mm); (513, 8, 12288, mm); (16, 12, 1024, mm);
+        (64, 12, 1024, mm); (513, 12, 1024, mm); (64, 16, 1024, mm)
     ];
     run_cuda_cases(true, None, 2026, 1e-4, &plain);
     run_cuda_cases(true, Some(1e-5), 3031, 1e-4, &plain);

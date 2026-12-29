@@ -157,7 +157,7 @@ impl Tokens for Generate {
     }
 
     fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.tokenizer.encode_special(text)
+        self.tokenizer.encode_prompt(text)
     }
 }
 
@@ -271,10 +271,10 @@ impl Generator for Queued {
             .encode(prompt, pcm)
     }
 
-    fn encode_image(&self, image: &[u8]) -> Result<EncodedImage, Error> {
+    fn encode_image(&self, image: &[u8], room: usize) -> Result<EncodedImage, Error> {
         let vis = self.generate.vision.as_ref();
         vis.ok_or("this model has no vision tower")?
-            .encode_image(image)
+            .encode_image(image, room)
     }
 
     fn prepare_visual(
@@ -438,6 +438,7 @@ impl Generate {
             min_tokens: params.min_tokens.saturating_sub(made),
             stop: self.stop.clone(),
             guide,
+            steering: params.steering,
             sampling: params.sampling,
             logprobs: params.logprobs,
             prompt_logprobs: params.prompt_logprobs,

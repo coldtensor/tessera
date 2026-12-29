@@ -1,4 +1,4 @@
-// Int8 activation prefill for rotated pmul1x-f16 on tensor ops.
+// Int8 activation prefill for rotated f16 books on tensor ops.
 
 using TmA8Dev = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
 using TmA8Group = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
@@ -121,6 +121,26 @@ struct TmA8Rows {
     }
 };
 
+// Sub-16KB pipelined double-buffered single-simdgroup token-scale A8 matmul.
+template <uint K2, uint BOOK, bool PICKED, uint BM>
+static inline void tm_a8_tok_pipe(
+    device const int8_t *xq, device const float *xs, TmWalk walk, device const float *sv,
+    ulong sv_off, device const float *extra, device float *out, uint m, uint n, uint k,
+    uint post, float cap, uint turned, uint ob, uint r0, uint nr, uint tid,
+    threadgroup int8_t *ws, threadgroup float *os,
+    threadgroup float *rs, threadgroup const uint *row_ids) {
+    uint simd = tid >> 5u;
+    device const int8_t *xrow = PICKED ? xq : (xq + ulong(r0) * k);
+    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, 32u, BM, true, int8_t, int>(
+        xrow, 0u, walk, k, tid, ws);
+    if (tid < nr) rs[tid] = xs[PICKED ? tid : (r0 + tid)];
+    else if (tid < BM) rs[tid] = 0.0f;
+    TmA8Rows<decltype(acc)> vals{&acc, rs};
+    tm_tx_store_ex<PICKED, 16u>(
+        acc, vals, TM_A8_STEP, sv, sv_off, extra, out, n, post, cap, turned,
+        ob, r0, nr, tid, simd * 16u, os, row_ids, m);
+}
+
 // The block sums tensor, in block mode only.
 template <bool BLOCKED, typename Op>
 static inline auto tm_a8_sums(thread Op &op) {
@@ -132,7 +152,7 @@ static inline auto tm_a8_sums(thread Op &op) {
 }
 
 // Int8 rows by int8 codes, scaled per row or block.
-template <uint K2, bool BLOCKED, bool PICKED, uint BM>
+template <uint K2, uint BOOK, bool BLOCKED, bool PICKED, uint BM>
 static inline void tm_a8_body(
     device const int8_t *xq, device const float *xs, TmWalk walk, device const float *sv,
     ulong sv_off, device const float *extra, device float *out, uint m, uint n, uint k,
@@ -140,7 +160,7 @@ static inline void tm_a8_body(
     threadgroup int8_t (*ws)[128u * TM_TX_WS], threadgroup float *os,
     threadgroup float *rs, threadgroup const uint *row_ids) {
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u, kb = k >> 7u;
-    TmWordMap wm = tm_word_map<K2, TM_BOOK_PMUL1X_I8>(lane);
+    TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint wrt0 = (simd * 16u + cc) * TM_TX_WS + (rr << 1u);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     constexpr auto desc = matmul2d_descriptor(
@@ -172,7 +192,7 @@ static inline void tm_a8_body(
         for (uint c = 0u; c < 128u / TM_TX_KC; c++, step++) {
             // Two tiles, so one barrier per chunk suffices.
             threadgroup int8_t *buf = ws[step & 1u];
-            tm_tx_decode<K2, TM_BOOK_PMUL1X_I8, int8_t>(
+            tm_tx_decode<K2, BOOK, int8_t>(
                 (device const uint *)gb, c, simd, lane, buf, wrt0, wm, sh, 32u - sh, 26u - sh);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             TmA8Group tb(buf, dextents<int32_t, 2>(TM_TX_KC, 128),
@@ -208,31 +228,88 @@ static inline void tm_a8_body(
     }
 }
 
-#define TM_A8_CALL(K2, BOOK, BLOCKED)                                                            \
-    tm_a8_body<K2, BLOCKED, false, (BLOCKED) ? TM_A8_BLK_ROWS : TM_TX_ROWS>(                     \
-        (device const int8_t *)x,                                                                \
-        (device const float *)((device const int8_t *)x                                          \
-            + ulong((m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS) * k),                       \
-        tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u), svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f,      \
-        turned, ob, r0, min((BLOCKED) ? TM_A8_BLK_ROWS : TM_TX_ROWS, m - r0), tid,               \
+#define TM_A8_XS_DENSE                                                                           \
+    ((device const float *)((device const int8_t *)x                                             \
+        + ulong((m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS) * k))
+
+#define TM_A8_TOK_CALL(K2, BOOK, H)                                                              \
+    tm_a8_tok_pipe<K2, BOOK, false, H>(                                                          \
+        (device const int8_t *)x, TM_A8_XS_DENSE, tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),        \
+        svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f, turned, ob, r0, nr, tid,                     \
         scratch.ws, scratch.os, rs, nullptr)
 
-#define TM_A8_KERNEL(NAME, BLOCKED)                                                              \
+#define TM_A8_TOK_DISPATCH(K2, BOOK, BM_TILE)                                                    \
+    if constexpr ((BM_TILE) == 128u) {                                                           \
+        if (nr > 64u) { TM_A8_TOK_CALL(K2, BOOK, 128u); }                                        \
+        else { TM_A8_TOK_CALL(K2, BOOK, 64u); }                                                  \
+    } else {                                                                                     \
+        TM_A8_TOK_CALL(K2, BOOK, BM_TILE);                                                       \
+    }
+
+#define TM_A8_TOK_KERNEL(NAME, BM_TILE, BODY)                                                    \
+    kernel void NAME(TM_ARGS) {                                                                  \
+        (void)suh; (void)ks; (void)book; (void)bias; (void)bits;                                 \
+        uint ob = tg.x, r0 = tg.y * uint(BM_TILE);                                               \
+        if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
+        uint nr = min(uint(BM_TILE), m - r0);                                                    \
+        threadgroup union {                                                                      \
+            int8_t ws[2u * 128u * 32u];                                                          \
+            float os[16u * 128u];                                                                \
+        } scratch;                                                                               \
+        threadgroup float rs[BM_TILE];                                                           \
+        BODY                                                                                     \
+    }
+
+#define TM_A8_TOK_FIXED(KN, K2, BOOK)                                                            \
+    TM_A8_TOK_KERNEL(tm_densetx16_a8tok_##KN, 16u, TM_A8_TOK_DISPATCH(K2, BOOK, 16u))            \
+    TM_A8_TOK_KERNEL(tm_densetx32_a8tok_##KN, 32u, TM_A8_TOK_DISPATCH(K2, BOOK, 32u))            \
+    TM_A8_TOK_KERNEL(tm_densetx_a8tok_##KN, 64u, TM_A8_TOK_DISPATCH(K2, BOOK, 64u))              \
+    TM_A8_TOK_KERNEL(tm_densetx128_a8tok_##KN, 128u, TM_A8_TOK_DISPATCH(K2, BOOK, 128u))
+
+#define TM_A8_TOK_DYN_SET(TAG, BOOK)                                                             \
+    TM_A8_TOK_KERNEL(tm_densetx16_a8##TAG##_tok, 16u,                                            \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 16u))                                     \
+    TM_A8_TOK_KERNEL(tm_densetx32_a8##TAG##_tok, 32u,                                            \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 32u))                                     \
+    TM_A8_TOK_KERNEL(tm_densetx_a8##TAG##_tok, 64u,                                              \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 64u))                                     \
+    TM_A8_TOK_KERNEL(tm_densetx128_a8##TAG##_tok, 128u,                                          \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 128u))
+
+#define TM_A8_FIXED_BOOKS(M)                                                                     \
+    M(k2, 4u, TM_BOOK_PMUL1X_I8)                                                                 \
+    M(k2p5, 5u, TM_BOOK_PMUL1X_I8)                                                               \
+    M(k3, 6u, TM_BOOK_PMUL1X_I8)                                                                 \
+    M(k4, 8u, TM_BOOK_PMUL1X_I8)                                                                 \
+    M(k4p5, 9u, TM_BOOK_PMUL1X_I8)                                                               \
+    M(m1f_k5, 10u, TM_BOOK_MUL1_I8)                                                              \
+    M(m1f_k6, 12u, TM_BOOK_MUL1_I8)
+
+TM_A8_FIXED_BOOKS(TM_A8_TOK_FIXED)
+TM_A8_TOK_DYN_SET(, TM_BOOK_PMUL1X_I8)
+TM_A8_TOK_DYN_SET(_m1f, TM_BOOK_MUL1_I8)
+
+#define TM_A8_BLK_CALL(K2, BOOK, UNUSED)                                                         \
+    tm_a8_body<K2, BOOK, true, false, TM_A8_BLK_ROWS>(                                           \
+        (device const int8_t *)x, TM_A8_XS_DENSE, tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),        \
+        svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f, turned, ob, r0,                              \
+        min(TM_A8_BLK_ROWS, m - r0), tid, scratch.ws, scratch.os, rs, nullptr)
+
+#define TM_A8_BLK_KERNEL(NAME, BOOK)                                                             \
     kernel void NAME(TM_ARGS) {                                                                  \
         (void)suh; (void)ks; (void)book; (void)bias;                                             \
-        constexpr uint BM = (BLOCKED) ? TM_A8_BLK_ROWS : TM_TX_ROWS;                             \
-        uint ob = tg.x, r0 = tg.y * BM;                                                          \
+        uint ob = tg.x, r0 = tg.y * TM_A8_BLK_ROWS;                                              \
         if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
         threadgroup union {                                                                      \
             int8_t ws[2][128u * TM_TX_WS];                                                       \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
         } scratch;                                                                               \
-        threadgroup float rs[((BLOCKED) ? 2u : 1u) * BM];                                           \
-        TM_DISPATCH_K2(TM_BOOK_PMUL1X_I8, bits, TM_A8_CALL, BLOCKED)                             \
+        threadgroup float rs[2u * TM_A8_BLK_ROWS];                                               \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_BLK_CALL, 0u)                                           \
     }
 
-TM_A8_KERNEL(tm_densetx_a8_tok, false)
-TM_A8_KERNEL(tm_densetx_a8_blk, true)
+TM_A8_BLK_KERNEL(tm_densetx_a8_blk, TM_BOOK_PMUL1X_I8)
+TM_A8_BLK_KERNEL(tm_densetx_a8_m1f_blk, TM_BOOK_MUL1_I8)
 
 // Rotates one picked block for row `xr` and expert `b`.
 static inline float4 tm_pick_a8_rot(
@@ -283,84 +360,148 @@ kernel void tm_picka8_prep_blk(TM_PICK_A8_PREP_ARGS) {
     }
 }
 
-// Row-scale A8 prep for picked tiles: one group per row.
+// Multi-row tile prep keeping `su` scales resident in registers.
+template <uint PASSES>
+static inline void tm_pick_a8_rows_reg(
+    device const float *x, device const uint *order, device const float *su,
+    device int8_t *out, device float *scales, uint start, uint nr, uint r0, uint r_end,
+    uint t, uint bm, uint k, uint kb, uint repeat, uint su_mode, ulong suoff,
+    uint simd, uint lane, uint tid, threadgroup float (*part)[8]) {
+    float4 sc[PASSES];
+    #pragma unroll
+    for (uint p = 0u; p < PASSES; ++p) {
+        uint blk = simd + p * 8u;
+        sc[p] = (blk < kb)
+            ? tm_load_scale4(su, suoff + (blk << 7u) + (lane << 2u), su_mode)
+            : float4(0.0f);
+    }
+    for (uint r = r0; r < r_end; ++r) {
+        ulong dst_row = ulong(t) * bm + r;
+        if (r >= nr) {
+            #pragma unroll
+            for (uint p = 0u; p < PASSES; ++p) {
+                uint blk = simd + p * 8u;
+                if (blk < kb) {
+                    *(device char4 *)(out + dst_row * k + (blk << 7u) + (lane << 2u)) = char4(0);
+                }
+            }
+            if (tid == 0u) scales[dst_row] = 0.0f;
+            continue;
+        }
+        uint xr = order[start + r] / repeat;
+        ulong xoff = ulong(xr) * k;
+        float4 v[PASSES];
+        float amax = 0.0f;
+        #pragma unroll
+        for (uint p = 0u; p < PASSES; ++p) {
+            uint blk = simd + p * 8u;
+            if (blk < kb) {
+                uint col = (blk << 7u) + (lane << 2u);
+                v[p] = tm_turn_in(*(device const float4 *)(x + xoff + col), sc[p], lane);
+                amax = max(amax, tm_a8_amax(v[p]));
+            }
+        }
+        amax = tm_a8_row_max(amax, simd, lane, 0u, 8u, part[r & 1u]);
+        float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
+        #pragma unroll
+        for (uint p = 0u; p < PASSES; ++p) {
+            uint blk = simd + p * 8u;
+            if (blk < kb) tm_pick_a8_put(out, dst_row, k, blk, lane, v[p], inv);
+        }
+        if (tid == 0u) scales[dst_row] = precise::divide(amax, 127.0f);
+    }
+}
+
+// Row-scale A8 prep for picked tiles: four groups per tile.
 kernel void tm_picka8_prep_tok(TM_PICK_A8_PREP_ARGS) {
-    uint r = tg.x, t = tg.y, kb = k >> 7u;
+    uint t = tg.y, kb = k >> 7u;
     if (t >= ids[0]) return;
     uint b = ids[1u + 3u * t], start = ids[2u + 3u * t], nr = ids[3u + 3u * t];
     uint h = min((nr + 15u) & ~15u, bm);
-    if (b == count || r >= h) return;
+    uint rpt = max(1u, bm >> 2u);
+    uint r0 = tg.x * rpt;
+    if (b == count || r0 >= h) return;
+    uint r_end = min(r0 + rpt, h);
     uint max_tiles = min(rows, rows / bm + count + 1u);
     device const uint *order = ids + 1u + 3u * max_tiles;
     device float *scales = (device float *)(out + ulong(max_tiles) * bm * k);
     uint simd = tid >> 5u, lane = tid & 31u;
-    ulong dst_row = ulong(t) * bm + r;
-    if (r >= nr) {
-        for (uint blk = simd; blk < kb; blk += 8u) {
-            *(device char4 *)(out + dst_row * k + (blk << 7u) + (lane << 2u)) = char4(0);
-        }
-        if (tid == 0u) scales[dst_row] = 0.0f;
-        return;
-    }
-    uint xr = order[start + r] / repeat;
-    ulong xoff = ulong(xr) * k, suoff = ulong(b) * k;
-    threadgroup float part[8];
+    ulong suoff = ulong(b) * k;
+    threadgroup float part[2][8];
     if (kb <= 16u) {
-        float4 v0 = (simd < kb) ? tm_pick_a8_rot(x, su, xoff, suoff, simd, su_mode, lane) : float4(0.0f);
-        float4 v1 = (simd + 8u < kb) ? tm_pick_a8_rot(x, su, xoff, suoff, simd + 8u, su_mode, lane) : float4(0.0f);
-        float amax = tm_a8_row_max(max(tm_a8_amax(v0), tm_a8_amax(v1)), simd, lane, 0u, 8u, part);
-        float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
-        if (simd < kb) tm_pick_a8_put(out, dst_row, k, simd, lane, v0, inv);
-        if (simd + 8u < kb) tm_pick_a8_put(out, dst_row, k, simd + 8u, lane, v1, inv);
-        if (tid == 0u) scales[dst_row] = precise::divide(amax, 127.0f);
+        tm_pick_a8_rows_reg<2u>(
+            x, order, su, out, scales, start, nr, r0, r_end, t, bm, k, kb, repeat, su_mode,
+            suoff, simd, lane, tid, part);
         return;
     }
     if (kb <= 32u) {
-        float4 v0 = tm_pick_a8_rot(x, su, xoff, suoff, simd, su_mode, lane);
-        float4 v1 = tm_pick_a8_rot(x, su, xoff, suoff, simd + 8u, su_mode, lane);
-        float4 v2 = (simd + 16u < kb) ? tm_pick_a8_rot(x, su, xoff, suoff, simd + 16u, su_mode, lane) : float4(0.0f);
-        float4 v3 = (simd + 24u < kb) ? tm_pick_a8_rot(x, su, xoff, suoff, simd + 24u, su_mode, lane) : float4(0.0f);
-        float amax = max(max(tm_a8_amax(v0), tm_a8_amax(v1)), max(tm_a8_amax(v2), tm_a8_amax(v3)));
-        amax = tm_a8_row_max(amax, simd, lane, 0u, 8u, part);
-        float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
-        tm_pick_a8_put(out, dst_row, k, simd, lane, v0, inv);
-        tm_pick_a8_put(out, dst_row, k, simd + 8u, lane, v1, inv);
-        if (simd + 16u < kb) tm_pick_a8_put(out, dst_row, k, simd + 16u, lane, v2, inv);
-        if (simd + 24u < kb) tm_pick_a8_put(out, dst_row, k, simd + 24u, lane, v3, inv);
-        if (tid == 0u) scales[dst_row] = precise::divide(amax, 127.0f);
+        tm_pick_a8_rows_reg<4u>(
+            x, order, su, out, scales, start, nr, r0, r_end, t, bm, k, kb, repeat, su_mode,
+            suoff, simd, lane, tid, part);
         return;
     }
-    float amax = 0.0f;
-    for (uint blk = simd; blk < kb; blk += 8u) {
-        amax = max(amax, tm_a8_amax(tm_pick_a8_rot(x, su, xoff, suoff, blk, su_mode, lane)));
+    for (uint r = r0; r < r_end; ++r) {
+        ulong dst_row = ulong(t) * bm + r;
+        if (r >= nr) {
+            for (uint blk = simd; blk < kb; blk += 8u) {
+                *(device char4 *)(out + dst_row * k + (blk << 7u) + (lane << 2u)) = char4(0);
+            }
+            if (tid == 0u) scales[dst_row] = 0.0f;
+            continue;
+        }
+        uint xr = order[start + r] / repeat;
+        ulong xoff = ulong(xr) * k;
+        float amax = 0.0f;
+        for (uint blk = simd; blk < kb; blk += 8u) {
+            amax = max(amax, tm_a8_amax(tm_pick_a8_rot(x, su, xoff, suoff, blk, su_mode, lane)));
+        }
+        amax = tm_a8_row_max(amax, simd, lane, 0u, 8u, part[r & 1u]);
+        float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
+        for (uint blk = simd; blk < kb; blk += 8u) {
+            tm_pick_a8_put(
+                out, dst_row, k, blk, lane, tm_pick_a8_rot(x, su, xoff, suoff, blk, su_mode, lane), inv);
+        }
+        if (tid == 0u) scales[dst_row] = precise::divide(amax, 127.0f);
     }
-    amax = tm_a8_row_max(amax, simd, lane, 0u, 8u, part);
-    float inv = amax > 0.0f ? precise::divide(127.0f, amax) : 0.0f;
-    for (uint blk = simd; blk < kb; blk += 8u) {
-        tm_pick_a8_put(out, dst_row, k, blk, lane, tm_pick_a8_rot(x, su, xoff, suoff, blk, su_mode, lane), inv);
-    }
-    if (tid == 0u) scales[dst_row] = precise::divide(amax, 127.0f);
 }
 
-#define TM_PICKTX_A8_CALL(K2, BLOCKED, BM_TILE, H)                                               \
+#define TM_PICKTX_A8_BLK_CALL(K2, BOOK, BM_TILE, H)                                              \
     {                                                                                            \
         device const float *xs = (device const float *)(xh + ulong(max_tiles) * uint(BM_TILE) * k)\
-            + ulong(t) * uint(BM_TILE) * ((BLOCKED) ? (k >> 7u) : 1u);                           \
-        tm_a8_body<K2, BLOCKED, true, H>(                                                        \
+            + ulong(t) * uint(BM_TILE) * (k >> 7u);                                              \
+        tm_a8_body<K2, BOOK, true, true, H>(                                                     \
             xh + ulong(t) * uint(BM_TILE) * k, xs,                                               \
-            tm_picked_walk<K2, TM_BOOK_PMUL1X_I8>(w, mat, n, k, ob), sv, ulong(e) * n, extra,    \
+            tm_picked_walk<K2, BOOK>(w, mat, n, k, ob), sv, ulong(e) * n, extra,                 \
             out, 0u, n, k, post, cap, turned, ob, 0u, nr, tid,                                   \
             scratch.ws, scratch.os, rs, row_ids);                                                \
     }
 
-#define TM_PICKTX_A8_DYN_CALL(K2, BOOK, BLOCKED, BM_TILE, H)                                     \
-    TM_PICKTX_A8_CALL(K2, BLOCKED, BM_TILE, H)
+#define TM_PICKTX_A8_TOK_CALL(K2, BOOK, BM_TILE, H)                                              \
+    {                                                                                            \
+        device const float *xs = (device const float *)(xh + ulong(max_tiles) * uint(BM_TILE) * k)\
+            + ulong(t) * uint(BM_TILE);                                                          \
+        tm_a8_tok_pipe<K2, BOOK, true, H>(                                                       \
+            xh + ulong(t) * uint(BM_TILE) * k, xs,                                               \
+            tm_picked_walk<K2, BOOK>(w, mat, n, k, ob), sv, ulong(e) * n, extra,                 \
+            out, 0u, n, k, post, cap, turned, ob, 0u, nr, tid,                                   \
+            scratch.ws, scratch.os, rs, row_ids);                                                \
+    }
 
-#define TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, H)                                               \
-    TM_DISPATCH_K2(TM_BOOK_PMUL1X_I8, ek, TM_PICKTX_A8_DYN_CALL, BLOCKED, BM_TILE, H)
+#define TM_PICKTX_A8_DYN_TOK_WRAP(UNUSED, BOOK, BM_TILE, H)                                      \
+    TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_A8_TOK_CALL, BM_TILE, H)
+
+#define TM_PICKTX_A8_DYN_BLK_WRAP(UNUSED, BOOK, BM_TILE, H)                                      \
+    TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_A8_BLK_CALL, BM_TILE, H)
 
 #define TM_PICKTX_A8_LADDER(CALL, A, B, BM_TILE)                                                 \
-    if constexpr ((BM_TILE) >= 64u) {                                                            \
+    if constexpr ((BM_TILE) >= 128u) {                                                           \
+        if (nr > 96u) { CALL(A, B, BM_TILE, 128u); }                                             \
+        else if (nr > 64u) { CALL(A, B, BM_TILE, 96u); }                                         \
+        else if (nr > 48u) { CALL(A, B, BM_TILE, 64u); }                                         \
+        else if (nr > 32u) { CALL(A, B, BM_TILE, 48u); }                                         \
+        else if (nr > 16u) { CALL(A, B, BM_TILE, 32u); }                                         \
+        else { CALL(A, B, BM_TILE, 16u); }                                                       \
+    } else if constexpr ((BM_TILE) >= 64u) {                                                     \
         if (nr > 48u) { CALL(A, B, BM_TILE, 64u); }                                              \
         else if (nr > 32u) { CALL(A, B, BM_TILE, 48u); }                                         \
         else if (nr > 16u) { CALL(A, B, BM_TILE, 32u); }                                         \
@@ -372,55 +513,61 @@ kernel void tm_picka8_prep_tok(TM_PICK_A8_PREP_ARGS) {
         CALL(A, B, BM_TILE, 16u);                                                                \
     }
 
-#define TM_PICKTX_A8_KERNEL(NAME, BLOCKED, BM_TILE, BODY)                                        \
+#define TM_PICKTX_A8_TOK_KERNEL(NAME, BM_TILE, BODY)                                             \
+    kernel void NAME(TM_PICKED_PF_ARGS, device const int8_t *xh [[buffer(18)]]) {                \
+        (void)x; (void)su; (void)repeat; (void)book;                                             \
+        threadgroup union {                                                                      \
+            int8_t ws[2u * 128u * 32u];                                                          \
+            float os[16u * 128u];                                                                \
+        } scratch;                                                                               \
+        threadgroup float rs[BM_TILE];                                                           \
+        TM_PICK_TILE_START(BM_TILE)                                                              \
+        BODY                                                                                     \
+    }
+
+#define TM_PICKTX_A8_BLK_KERNEL(NAME, BM_TILE, BODY)                                             \
     kernel void NAME(TM_PICKED_PF_ARGS, device const int8_t *xh [[buffer(18)]]) {                \
         (void)x; (void)su; (void)repeat; (void)book;                                             \
         threadgroup union {                                                                      \
             int8_t ws[2][128u * TM_TX_WS];                                                       \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
         } scratch;                                                                               \
-        threadgroup float rs[((BLOCKED) ? 2u : 1u) * (BM_TILE)];                                 \
+        threadgroup float rs[2u * (BM_TILE)];                                                    \
         TM_PICK_TILE_START(BM_TILE)                                                              \
         BODY                                                                                     \
     }
 
-#define TM_PICKTX_A8_FIXED(NAME, K2, BLOCKED, BM_TILE)                                           \
-    TM_PICKTX_A8_KERNEL(NAME, BLOCKED, BM_TILE, TM_PICKTX_A8_LADDER(TM_PICKTX_A8_CALL, K2, BLOCKED, BM_TILE))
+#define TM_PICKTX_A8_FIXED(KN, K2, BOOK)                                                         \
+    TM_PICKTX_A8_TOK_KERNEL(tm_picktx16_a8tok_##KN, 16u,                                         \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_TOK_CALL, K2, BOOK, 16u))                               \
+    TM_PICKTX_A8_TOK_KERNEL(tm_picktx32_a8tok_##KN, 32u,                                         \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_TOK_CALL, K2, BOOK, 32u))                               \
+    TM_PICKTX_A8_TOK_KERNEL(tm_picktx_a8tok_##KN, 64u,                                           \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_TOK_CALL, K2, BOOK, 64u))                               \
+    TM_PICKTX_A8_TOK_KERNEL(tm_picktx128_a8tok_##KN, 128u,                                       \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_TOK_CALL, K2, BOOK, 128u))                              \
+    TM_PICKTX_A8_BLK_KERNEL(tm_picktx16_a8blk_##KN, 16u,                                         \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_BLK_CALL, K2, BOOK, 16u))                               \
+    TM_PICKTX_A8_BLK_KERNEL(tm_picktx32_a8blk_##KN, 32u,                                         \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_BLK_CALL, K2, BOOK, 32u))
 
-#define TM_PICKTX_A8_TOK_FIXED(KN, K2)                                                           \
-    TM_PICKTX_A8_FIXED(tm_picktx16_a8tok_##KN, K2, false, 16u)                                   \
-    TM_PICKTX_A8_FIXED(tm_picktx32_a8tok_##KN, K2, false, 32u)                                   \
-    TM_PICKTX_A8_FIXED(tm_picktx_a8tok_##KN, K2, false, 64u)
+TM_A8_FIXED_BOOKS(TM_PICKTX_A8_FIXED)
 
-#define TM_PICKTX_A8_BLK_FIXED(KN, K2)                                                           \
-    TM_PICKTX_A8_FIXED(tm_picktx16_a8blk_##KN, K2, true, 16u)                                    \
-    TM_PICKTX_A8_FIXED(tm_picktx32_a8blk_##KN, K2, true, 32u)
+#define TM_PICKTX_A8_TOK_DYN(NAME, BOOK, BM_TILE)                                                \
+    TM_PICKTX_A8_TOK_KERNEL(NAME, BM_TILE,                                                       \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_DYN_TOK_WRAP, 0u, BOOK, BM_TILE))
 
-TM_PICKTX_A8_TOK_FIXED(k2, 4u)
-TM_PICKTX_A8_TOK_FIXED(k2p5, 5u)
-TM_PICKTX_A8_TOK_FIXED(k3, 6u)
-TM_PICKTX_A8_TOK_FIXED(k4, 8u)
-TM_PICKTX_A8_BLK_FIXED(k2, 4u)
-TM_PICKTX_A8_BLK_FIXED(k2p5, 5u)
-TM_PICKTX_A8_BLK_FIXED(k3, 6u)
-TM_PICKTX_A8_BLK_FIXED(k4, 8u)
+#define TM_PICKTX_A8_BLK_DYN(NAME, BOOK, BM_TILE)                                                \
+    TM_PICKTX_A8_BLK_KERNEL(NAME, BM_TILE,                                                       \
+        TM_PICKTX_A8_LADDER(TM_PICKTX_A8_DYN_BLK_WRAP, 0u, BOOK, BM_TILE))
 
-#define TM_PICKTX_A8_DYN(NAME, BLOCKED, BM_TILE)                                                 \
-    TM_PICKTX_A8_KERNEL(NAME, BLOCKED, BM_TILE,                                                  \
-        if constexpr ((BM_TILE) >= 64u) {                                                        \
-            if (nr > 48u) { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 64u) }                       \
-            else if (nr > 32u) { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 48u) }                  \
-            else if (nr > 16u) { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 32u) }                  \
-            else { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 16u) }                                \
-        } else if constexpr ((BM_TILE) >= 32u) {                                                 \
-            if (nr > 16u) { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 32u) }                       \
-            else { TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 16u) }                                \
-        } else {                                                                                 \
-            TM_PICKTX_A8_DYN_WRAP(BLOCKED, BM_TILE, 16u)                                         \
-        })
+#define TM_PICKTX_A8_DYN_SET(TAG, BOOK)                                                          \
+    TM_PICKTX_A8_TOK_DYN(tm_picktx16_a8##TAG##_tok, BOOK, 16u)                                   \
+    TM_PICKTX_A8_TOK_DYN(tm_picktx32_a8##TAG##_tok, BOOK, 32u)                                   \
+    TM_PICKTX_A8_TOK_DYN(tm_picktx_a8##TAG##_tok, BOOK, 64u)                                     \
+    TM_PICKTX_A8_TOK_DYN(tm_picktx128_a8##TAG##_tok, BOOK, 128u)                                 \
+    TM_PICKTX_A8_BLK_DYN(tm_picktx16_a8##TAG##_blk, BOOK, 16u)                                   \
+    TM_PICKTX_A8_BLK_DYN(tm_picktx32_a8##TAG##_blk, BOOK, 32u)
 
-TM_PICKTX_A8_DYN(tm_picktx16_a8_tok, false, 16u)
-TM_PICKTX_A8_DYN(tm_picktx32_a8_tok, false, 32u)
-TM_PICKTX_A8_DYN(tm_picktx_a8_tok, false, 64u)
-TM_PICKTX_A8_DYN(tm_picktx16_a8_blk, true, 16u)
-TM_PICKTX_A8_DYN(tm_picktx32_a8_blk, true, 32u)
+TM_PICKTX_A8_DYN_SET(, TM_BOOK_PMUL1X_I8)
+TM_PICKTX_A8_DYN_SET(_m1f, TM_BOOK_MUL1_I8)
